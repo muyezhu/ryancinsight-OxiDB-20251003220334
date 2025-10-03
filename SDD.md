@@ -118,7 +118,8 @@ This provides a basic, persistent key-value store implementation using a single 
 
 *   **Persistence (`save_to_disk`)**:
     *   Any operation that modifies the data (`put`, `delete`) triggers a full rewrite of the data file by calling `save_to_disk()`.
-    *   This method iterates over the entire `cache`, serializes each key-value pair, and writes them sequentially to the file using a `BufWriter`. The file is truncated before writing (opened with `truncate(true)` and `create(true)` options).
+    *   The method serializes the entire cache into a temporary sibling file (`<data file>.tmp`), flushes and `sync`s it to disk, and then atomically renames the temporary file over the main database file. This guards against the previous failure mode where truncating the live file and crashing mid-write would corrupt persisted data.
+    *   On startup, `load_from_disk` looks for a leftover temporary file. If the file contains a valid database snapshot it is promoted atomically; otherwise, the temp file is discarded and the last durable snapshot is loaded. This provides basic crash recovery without a full WAL.
     *   This approach is simple but inefficient for large datasets or frequent writes.
 
 *   **Serialization Format (in the file):**

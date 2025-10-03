@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Write, ErrorKind, BufRead}; // Added BufRead
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write}; // Added BufRead
 use std::path::{Path, PathBuf};
 use crate::core::common::error::DbError;
 use crate::core::storage::engine::traits::KeyValueStore;
@@ -25,41 +26,31 @@ impl SimpleFileKvStore {
     }
 
     fn load_from_disk(&mut self) -> Result<(), DbError> {
-        self.cache.clear();
-        let file = match File::open(&self.file_path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(DbError::IoError(e)),
-        };
-
-        let mut reader = BufReader::new(file);
-
-        loop {
-            // Check for EOF *before* trying to read the length of the key.
-            let buffer = reader.fill_buf().map_err(DbError::IoError)?;
-            if buffer.is_empty() {
-                break; // Clean EOF
+        let temp_path = Self::temp_file_path(&self.file_path);
+        if temp_path.exists() {
+            match Self::read_store_file(&temp_path) {
+                Ok(temp_cache) => {
+                    std::fs::rename(&temp_path, &self.file_path).map_err(DbError::IoError)?;
+                    self.cache = temp_cache;
+                    return Ok(());
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&temp_path);
+                }
             }
-
-            let key = Vec::<u8>::deserialize(&mut reader)
-                .map_err(|e| DbError::StorageError(format!("Failed to deserialize key: {}", e)))?;
-            
-            // If key deserialization succeeded, a value must follow.
-            // Any error here (including UnexpectedEof) means a corrupted/truncated file.
-            let value = Vec::<u8>::deserialize(&mut reader)
-                .map_err(|e| DbError::StorageError(format!("Failed to deserialize value for key {:?}: {}", String::from_utf8_lossy(&key), e)))?;
-            
-            self.cache.insert(key, value);
         }
+
+        self.cache = Self::read_store_file(&self.file_path)?;
         Ok(())
     }
 
     fn save_to_disk(&self) -> Result<(), DbError> {
+        let temp_path = Self::temp_file_path(&self.file_path);
         let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(&self.file_path)
+            .open(&temp_path)
             .map_err(DbError::IoError)?;
         let mut writer = BufWriter::new(file);
 
@@ -67,8 +58,63 @@ impl SimpleFileKvStore {
             Vec::<u8>::serialize(key, &mut writer)?;
             Vec::<u8>::serialize(value, &mut writer)?;
         }
+
         writer.flush().map_err(DbError::IoError)?;
+        writer
+            .get_ref()
+            .sync_data()
+            .map_err(DbError::IoError)?;
+        drop(writer);
+
+        std::fs::rename(&temp_path, &self.file_path).map_err(DbError::IoError)?;
         Ok(())
+    }
+
+    fn read_store_file(path: &Path) -> Result<HashMap<Vec<u8>, Vec<u8>>, DbError> {
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(e) => return Err(DbError::IoError(e)),
+        };
+
+        let mut reader = BufReader::new(file);
+        let mut cache = HashMap::new();
+
+        loop {
+            let buffer = reader.fill_buf().map_err(DbError::IoError)?;
+            if buffer.is_empty() {
+                break;
+            }
+
+            let key = Vec::<u8>::deserialize(&mut reader)
+                .map_err(|e| DbError::StorageError(format!("Failed to deserialize key: {}", e)))?;
+
+            let value = Vec::<u8>::deserialize(&mut reader).map_err(|e| {
+                DbError::StorageError(format!(
+                    "Failed to deserialize value for key {:?}: {}",
+                    String::from_utf8_lossy(&key),
+                    e
+                ))
+            })?;
+
+            cache.insert(key, value);
+        }
+
+        Ok(cache)
+    }
+
+    fn temp_file_path(path: &Path) -> PathBuf {
+        let mut temp_path = path.to_path_buf();
+        let temp_name = path
+            .file_name()
+            .map(|name| {
+                let mut name_with_suffix = OsString::from(name);
+                name_with_suffix.push(".tmp");
+                name_with_suffix
+            })
+            .unwrap_or_else(|| OsString::from("oxidb.tmp"));
+        temp_path.set_file_name(temp_name);
+        temp_path
     }
 }
 
@@ -99,7 +145,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::NamedTempFile;
+    use tempfile::{tempdir, NamedTempFile};
 
     #[test]
     fn test_new_store_empty_and_reload() {
@@ -229,7 +275,7 @@ mod tests {
     fn test_load_from_malformed_file_value_eof() {
         let temp_file = NamedTempFile::new().unwrap();
         let path = temp_file.path();
-        
+
         let mut file_content = Vec::new();
         let key = b"mykey".to_vec();
         // Write a valid key
@@ -249,5 +295,56 @@ mod tests {
             },
             e => panic!("Unexpected error type for malformed value (EOF): {:?}", e),
         }
+    }
+
+    #[test]
+    fn test_recover_from_temp_file() {
+        let temp_dir = tempdir().unwrap();
+        let data_path = temp_dir.path().join("store.db");
+
+        let key = b"temp_key".to_vec();
+        let original_value = b"original".to_vec();
+        let updated_value = b"updated".to_vec();
+
+        {
+            let mut store = SimpleFileKvStore::new(&data_path).unwrap();
+            store.put(key.clone(), original_value.clone()).unwrap();
+        }
+
+        let temp_path = SimpleFileKvStore::temp_file_path(&data_path);
+        let mut temp_contents = Vec::new();
+        Vec::<u8>::serialize(&key, &mut temp_contents).unwrap();
+        Vec::<u8>::serialize(&updated_value, &mut temp_contents).unwrap();
+        std::fs::write(&temp_path, temp_contents).unwrap();
+
+        let recovered_store = SimpleFileKvStore::new(&data_path).unwrap();
+        assert_eq!(recovered_store.get(&key).unwrap(), Some(updated_value));
+        assert!(!temp_path.exists());
+    }
+
+    #[test]
+    fn test_ignore_corrupted_temp_file() {
+        let temp_dir = tempdir().unwrap();
+        let data_path = temp_dir.path().join("store.db");
+
+        let key = b"temp_key".to_vec();
+        let original_value = b"original".to_vec();
+
+        {
+            let mut store = SimpleFileKvStore::new(&data_path).unwrap();
+            store.put(key.clone(), original_value.clone()).unwrap();
+        }
+
+        let temp_path = SimpleFileKvStore::temp_file_path(&data_path);
+        let mut corrupt_contents = Vec::new();
+        Vec::<u8>::serialize(&key, &mut corrupt_contents).unwrap();
+        let claimed_len: u64 = 10;
+        u64::serialize(&claimed_len, &mut corrupt_contents).unwrap();
+        corrupt_contents.extend_from_slice(b"bad");
+        std::fs::write(&temp_path, corrupt_contents).unwrap();
+
+        let recovered_store = SimpleFileKvStore::new(&data_path).unwrap();
+        assert_eq!(recovered_store.get(&key).unwrap(), Some(original_value));
+        assert!(!temp_path.exists());
     }
 }
