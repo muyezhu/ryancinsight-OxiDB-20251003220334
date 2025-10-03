@@ -103,25 +103,54 @@ To ensure flexibility and modularity, the storage engine will be built around a 
 
 ### 3.3. SimpleFileKvStore Implementation (`src/core/storage/engine/simple_file_kv_store.rs`)
 
-This provides a basic, persistent key-value store implementation using a single file for `oxidb`.
+This provides a basic, persistent key-value store implementation using a single file for `oxidb`, with atomic transaction support through Write-Ahead Logging (WAL).
 
 *   **Structure:**
     *   `file_path: PathBuf`: Stores the path to the data file.
     *   `cache: HashMap<Vec<u8>, Vec<u8>>`: An in-memory cache of the entire database content. All operations (`put`, `get`, `delete`, `contains_key`) primarily interact with this cache.
+    *   `wal_path: PathBuf`: Path to the Write-Ahead Log file used for durability and crash recovery (uses `.wal` suffix).
 
 *   **Initialization (`new`)**:
     *   When a `SimpleFileKvStore` is created with a file path:
+        *   First, it performs crash recovery by checking for and cleaning up any orphaned temporary files
         *   It calls an internal `load_from_disk()` method.
         *   `load_from_disk()` attempts to open the file. If the file is not found, it's treated as a new store (empty cache), which is not an error.
         *   If the file exists, its entire content is read using a `BufReader`. The method then deserializes key-value pairs sequentially and populates the in-memory `cache`.
-    *   This means the entire dataset is loaded into memory upon startup if the file exists and contains data.
+        *   Finally, it checks for a WAL file and replays any pending operations to ensure all committed transactions are applied
+    *   This means the entire dataset is loaded into memory upon startup if the file exists and contains data, plus any pending WAL operations are applied.
 
-*   **Persistence (`save_to_disk`)**:
-    *   Any operation that modifies the data (`put`, `delete`) triggers a full rewrite of the data file by calling `save_to_disk()`.
-    *   This method iterates over the entire `cache`, serializes each key-value pair, and writes them sequentially to the file using a `BufWriter`. The file is truncated before writing (opened with `truncate(true)` and `create(true)` options).
-    *   This approach is simple but inefficient for large datasets or frequent writes.
+*   **Persistence (`save_to_disk`)** - **With Atomic Write Support**:
+    *   Any operation that modifies the data (`put`, `delete`) first writes to the WAL for durability, then triggers a full rewrite of the data file by calling `save_to_disk()`.
+    *   **Atomic Write Implementation:**
+        *   The method uses a temporary file strategy to ensure atomicity:
+            1. Writes all data to a temporary file (`.tmp.{counter}` suffix)
+            2. Flushes and syncs the temporary file to ensure data is on disk
+            3. Atomically renames the temporary file to the main database file
+            4. Clears the WAL after successful persistence
+        *   On Unix systems, the rename operation is atomic at the OS level
+        *   On Windows, the existing file is removed before rename (slightly less atomic but still safe)
+        *   If the rename fails, the temporary file is cleaned up
+        *   This ensures that the database file is never in a partially written state
 
-*   **Serialization Format (in the file):**
+*   **Write-Ahead Logging (WAL)**:
+    *   **Purpose**: Provides durability and crash recovery by logging operations before they're applied to the main data file
+    *   **Operation Flow**:
+        1. When `put()` or `delete()` is called, the operation is first appended to the WAL file
+        2. The WAL entry is flushed and synced to disk for durability
+        3. The operation is applied to the in-memory cache
+        4. The full database is saved to disk atomically
+        5. The WAL is cleared after successful save
+    *   **WAL Format**:
+        *   Each operation is serialized with a type byte (1 for Put, 2 for Delete)
+        *   For Put: type byte + serialized key + serialized value
+        *   For Delete: type byte + serialized key
+    *   **Recovery Process**:
+        1. On startup, any orphaned temporary files are cleaned up
+        2. The main data file is loaded into memory
+        3. If a WAL file exists, its operations are replayed to recover uncommitted transactions
+        4. After successful recovery, the data is saved and the WAL is cleared
+
+*   **Serialization Format (in the main data file):**
     *   Each key-value pair is stored sequentially. Keys and values are `Vec<u8>`.
     *   The key is serialized first: its length as a `u64` (big-endian, 8 bytes), followed by the key bytes. This uses `Vec<u8>::serialize()` which in turn uses `u64::serialize()` for the length.
     *   The value is serialized immediately after its corresponding key, using the same length-prefixing format.
@@ -131,11 +160,67 @@ This provides a basic, persistent key-value store implementation using a single 
     *   I/O errors during file operations are wrapped in `DbError::IoError` (e.g., by `File::open`, `writer.flush`).
     *   Failures during the load loop (e.g., malformed data, unexpected EOF after a key or during a value) are typically wrapped into `DbError::StorageError` with a descriptive message.
 
+*   **Atomicity Guarantees:**
+    *   **All-or-Nothing Writes**: The temporary file + rename strategy ensures that either all data is written successfully or none is (no partial writes)
+    *   **Crash Recovery**: WAL ensures that committed operations survive crashes and are replayed on recovery
+    *   **Consistency**: The database is always in a consistent state - either the old version or the new version, never partially updated
+    *   **Durability**: Operations are logged to WAL and synced to disk before being acknowledged
+    *   **Isolation**: Currently single-threaded, so no concurrent access issues
+
 *   **Limitations for this initial version:**
     *   **Scalability:** Loads the entire database into memory. Not suitable for datasets larger than available RAM.
     *   **Write Performance:** Rewrites the entire file on every `put` or `delete` operation.
     *   **Concurrency:** Not thread-safe for concurrent access.
     *   This implementation serves as a basic starting point for `oxidb`.
+
+#### 3.3.1. Atomicity and Transaction Support
+
+The `SimpleFileKvStore` has been enhanced with atomic transaction capabilities to ensure data consistency and durability even in the face of crashes or system failures.
+
+*   **Atomic Write Strategy:**
+    *   **Temporary File + Rename:** When persisting data to disk (`save_to_disk`), the implementation:
+        1. Writes the complete database content to a temporary file (`.tmp.{counter}`)
+        2. Flushes and syncs the temporary file to ensure data is physically written to disk
+        3. Atomically renames the temporary file to the main database file
+        4. On Unix systems, the rename operation is atomic at the OS level
+        5. On Windows, the target file is removed first (less atomic but still safer than direct overwrite)
+    *   **Benefits:** Prevents partial writes and corruption if the process crashes during save operations
+
+*   **Write-Ahead Log (WAL):**
+    *   **Purpose:** Provides durability for individual operations before they are persisted to the main data file
+    *   **Operation Flow:**
+        1. Before modifying the in-memory cache, operations are first written to a WAL file (`.wal`)
+        2. The WAL entry is flushed and synced to disk for durability
+        3. The in-memory cache is updated
+        4. Periodically (currently after each operation), the full cache is saved to the main file
+        5. After successful save, the WAL is cleared
+    *   **WAL Format:**
+        *   Each entry starts with an operation type byte (1 for Put, 2 for Delete)
+        *   Followed by serialized key and value data using the same format as the main file
+    *   **Recovery Process:**
+        1. On startup, check for orphaned temporary files and clean them up
+        2. Load the main data file if it exists
+        3. Check for a WAL file and replay any pending operations
+        4. This ensures no committed operations are lost even if the process crashed
+
+*   **Error Handling and Recovery:**
+    *   **Orphaned Temp Files:** During initialization, the system scans for and removes any `.tmp.*` files that may have been left from interrupted save operations
+    *   **WAL Replay:** If a WAL file exists on startup, all operations in it are replayed to restore the database to its last consistent state
+    *   **Robust Error Propagation:** All I/O operations properly handle and propagate errors using the `DbError` type
+
+*   **Testing:**
+    *   Comprehensive test suite includes:
+        *   Atomic write verification
+        *   WAL recovery after simulated crashes
+        *   Consistency checks across multiple operations
+        *   Temp file cleanup verification
+        *   WAL clearing after successful saves
+
+*   **Future Improvements:**
+    *   **Batching:** Currently saves after every operation; could batch multiple operations before persisting
+    *   **Checkpointing:** Implement periodic checkpoints to reduce WAL replay time
+    *   **Group Commit:** Batch multiple WAL writes together for better performance
+    *   **Two-Phase Commit:** For distributed transaction support in the future
 
 ### 3.4. Indexing Strategies (`src/core/storage/indexing`)
 
