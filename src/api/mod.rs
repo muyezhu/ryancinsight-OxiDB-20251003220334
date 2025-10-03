@@ -5,7 +5,8 @@
 
 use crate::core::common::error::DbError;
 use crate::core::query::commands::{Command, Key, Value};
-use crate::core::query::executor::{execute_command, ExecutionResult}; // Added ExecutionResult
+use crate::core::query::executor::{execute_command, ExecutionResult};
+use crate::core::query::parser::parse_query_string;
 use crate::core::storage::engine::simple_file_kv_store::SimpleFileKvStore;
 use std::path::Path;
 
@@ -127,6 +128,26 @@ impl Oxidb {
     /// serialization issues). See `SimpleFileKvStore::save_to_disk` for more details.
     pub fn persist(&mut self) -> Result<(), DbError> {
         self.store.save_to_disk()
+    }
+
+    /// Executes a query from a raw string.
+    ///
+    /// This method provides a string-based interface for database operations.
+    /// It parses the query string, executes the corresponding command, and returns
+    /// the result.
+    ///
+    /// # Arguments
+    ///
+    /// * `query_string` - The raw string query to execute (e.g., "GET mykey").
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(ExecutionResult)` if the query is valid and executes successfully.
+    /// * `Err(DbError)` if the query is invalid (`DbError::InvalidQuery`) or if
+    ///   an error occurs during execution.
+    pub fn execute_query_str(&mut self, query_string: &str) -> Result<ExecutionResult, DbError> {
+        let command = parse_query_string(query_string)?;
+        execute_command(&mut self.store, command)
     }
 }
 
@@ -263,5 +284,78 @@ mod tests {
         let get_result = reloaded_db.get(key.clone());
         assert!(get_result.is_ok());
         assert_eq!(get_result.unwrap(), Some(value));
+    }
+
+    #[test]
+    fn test_execute_query_str_insert_and_get() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        // Insert
+        let insert_result = db.execute_query_str("INSERT key1 value1");
+        assert!(insert_result.is_ok());
+        assert_eq!(insert_result.unwrap(), ExecutionResult::Success);
+
+        // Get
+        let get_result = db.execute_query_str("GET key1");
+        assert!(get_result.is_ok());
+        assert_eq!(
+            get_result.unwrap(),
+            ExecutionResult::Value(Some(b"value1".to_vec()))
+        );
+    }
+
+    #[test]
+    fn test_execute_query_str_delete() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        db.execute_query_str("INSERT key2 value2").unwrap();
+
+        // Delete
+        let delete_result = db.execute_query_str("DELETE key2");
+        assert!(delete_result.is_ok());
+        assert_eq!(delete_result.unwrap(), ExecutionResult::Deleted(true));
+
+        // Get deleted key
+        let get_result = db.execute_query_str("GET key2");
+        assert!(get_result.is_ok());
+        assert_eq!(get_result.unwrap(), ExecutionResult::Value(None));
+    }
+
+    #[test]
+    fn test_execute_query_str_get_non_existent() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        let get_result = db.execute_query_str("GET non_existent_key");
+        assert!(get_result.is_ok());
+        assert_eq!(get_result.unwrap(), ExecutionResult::Value(None));
+    }
+
+    #[test]
+    fn test_execute_query_str_invalid_query() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        let result = db.execute_query_str("GET key without_enough_args");
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            DbError::InvalidQuery(_) => (),
+            _ => panic!("Expected InvalidQuery error"),
+        }
+    }
+
+    #[test]
+    fn test_execute_query_str_unknown_command() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        let result = db.execute_query_str("UNKNOWNCOMMAND key value");
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            DbError::InvalidQuery(_) => (),
+            _ => panic!("Expected InvalidQuery error"),
+        }
     }
 }
