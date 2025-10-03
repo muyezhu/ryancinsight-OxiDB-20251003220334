@@ -18,6 +18,8 @@ pub mod api;
 pub use api::Oxidb;
 // DbError is the primary error type used throughout the crate.
 pub use crate::core::common::error::DbError;
+// ExecutionResult is returned from query execution
+pub use crate::core::query::executor::ExecutionResult;
 
 #[cfg(test)]
 mod tests {

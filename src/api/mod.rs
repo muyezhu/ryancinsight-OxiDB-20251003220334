@@ -6,6 +6,7 @@
 use crate::core::common::error::DbError;
 use crate::core::query::commands::{Command, Key, Value};
 use crate::core::query::executor::{execute_command, ExecutionResult}; // Added ExecutionResult
+use crate::core::query::parser::parse_query_string;
 use crate::core::storage::engine::simple_file_kv_store::SimpleFileKvStore;
 use std::path::Path;
 
@@ -127,6 +128,61 @@ impl Oxidb {
     /// serialization issues). See `SimpleFileKvStore::save_to_disk` for more details.
     pub fn persist(&mut self) -> Result<(), DbError> {
         self.store.save_to_disk()
+    }
+
+    /// Executes a string-based query and returns the result.
+    ///
+    /// This method parses a string query into an internal `Command` representation
+    /// and then executes it against the database.
+    ///
+    /// # Supported Query Syntax
+    ///
+    /// * `GET <key>` - Retrieves the value associated with a key
+    /// * `INSERT <key> <value>` - Inserts or updates a key-value pair
+    /// * `DELETE <key>` - Deletes a key-value pair
+    ///
+    /// Commands are case-insensitive. Keys and values are treated as UTF-8 strings.
+    /// For values containing spaces, use double quotes (e.g., `INSERT mykey "my value"`).
+    ///
+    /// # Arguments
+    ///
+    /// * `query_string` - The string query to parse and execute
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(ExecutionResult)` - The result of the executed command:
+    ///   - `ExecutionResult::Value(Some(Vec<u8>))` for successful GET with a value
+    ///   - `ExecutionResult::Value(None)` for GET when key not found
+    ///   - `ExecutionResult::Success` for successful INSERT
+    ///   - `ExecutionResult::Deleted(true)` for successful DELETE
+    ///   - `ExecutionResult::Deleted(false)` for DELETE when key not found
+    /// * `Err(DbError)` - If the query is invalid or execution fails
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use oxidb::api::Oxidb;
+    /// # use oxidb::core::query::executor::ExecutionResult;
+    /// # use tempfile::NamedTempFile;
+    /// # let temp_file = NamedTempFile::new().unwrap();
+    /// # let mut db = Oxidb::new(temp_file.path()).unwrap();
+    /// // Insert a value
+    /// let result = db.execute_query_str("INSERT greeting \"Hello, World!\"").unwrap();
+    /// assert!(matches!(result, ExecutionResult::Success));
+    ///
+    /// // Retrieve the value
+    /// let result = db.execute_query_str("GET greeting").unwrap();
+    /// if let ExecutionResult::Value(Some(value)) = result {
+    ///     assert_eq!(value, b"Hello, World!");
+    /// }
+    ///
+    /// // Delete the value
+    /// let result = db.execute_query_str("DELETE greeting").unwrap();
+    /// assert!(matches!(result, ExecutionResult::Deleted(true)));
+    /// ```
+    pub fn execute_query_str(&mut self, query_string: &str) -> Result<ExecutionResult, DbError> {
+        let command = parse_query_string(query_string)?;
+        execute_command(&mut self.store, command)
     }
 }
 
@@ -263,5 +319,278 @@ mod tests {
         let get_result = reloaded_db.get(key.clone());
         assert!(get_result.is_ok());
         assert_eq!(get_result.unwrap(), Some(value));
+    }
+
+    #[test]
+    fn test_execute_query_str_insert_and_get() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        // Test INSERT command
+        let insert_result = db.execute_query_str("INSERT test_key test_value");
+        assert!(insert_result.is_ok());
+        assert_eq!(insert_result.unwrap(), ExecutionResult::Success);
+
+        // Test GET command
+        let get_result = db.execute_query_str("GET test_key");
+        assert!(get_result.is_ok());
+        assert_eq!(get_result.unwrap(), ExecutionResult::Value(Some(b"test_value".to_vec())));
+    }
+
+    #[test]
+    fn test_execute_query_str_with_quoted_values() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        // Insert value with spaces
+        let insert_result = db.execute_query_str("INSERT message \"Hello World from Oxidb\"");
+        assert!(insert_result.is_ok());
+        assert_eq!(insert_result.unwrap(), ExecutionResult::Success);
+
+        // Retrieve the value
+        let get_result = db.execute_query_str("GET message");
+        assert!(get_result.is_ok());
+        assert_eq!(
+            get_result.unwrap(),
+            ExecutionResult::Value(Some(b"Hello World from Oxidb".to_vec()))
+        );
+    }
+
+    #[test]
+    fn test_execute_query_str_delete() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        // Insert a value
+        db.execute_query_str("INSERT deleteme somevalue").unwrap();
+
+        // Verify it exists
+        let get_result = db.execute_query_str("GET deleteme");
+        assert!(matches!(get_result, Ok(ExecutionResult::Value(Some(_)))));
+
+        // Delete the value
+        let delete_result = db.execute_query_str("DELETE deleteme");
+        assert!(delete_result.is_ok());
+        assert_eq!(delete_result.unwrap(), ExecutionResult::Deleted(true));
+
+        // Verify it's gone
+        let get_after_delete = db.execute_query_str("GET deleteme");
+        assert!(get_after_delete.is_ok());
+        assert_eq!(get_after_delete.unwrap(), ExecutionResult::Value(None));
+    }
+
+    #[test]
+    fn test_execute_query_str_delete_non_existent() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        let delete_result = db.execute_query_str("DELETE nonexistent");
+        assert!(delete_result.is_ok());
+        assert_eq!(delete_result.unwrap(), ExecutionResult::Deleted(false));
+    }
+
+    #[test]
+    fn test_execute_query_str_case_insensitive() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        // Test case variations
+        assert!(db.execute_query_str("insert key1 value1").is_ok());
+        assert!(db.execute_query_str("INSERT key2 value2").is_ok());
+        assert!(db.execute_query_str("InSeRt key3 value3").is_ok());
+
+        assert!(matches!(
+            db.execute_query_str("get key1"),
+            Ok(ExecutionResult::Value(Some(_)))
+        ));
+        assert!(matches!(
+            db.execute_query_str("GET key2"),
+            Ok(ExecutionResult::Value(Some(_)))
+        ));
+        assert!(matches!(
+            db.execute_query_str("GeT key3"),
+            Ok(ExecutionResult::Value(Some(_)))
+        ));
+
+        assert_eq!(
+            db.execute_query_str("delete key1").unwrap(),
+            ExecutionResult::Deleted(true)
+        );
+        assert_eq!(
+            db.execute_query_str("DELETE key2").unwrap(),
+            ExecutionResult::Deleted(true)
+        );
+        assert_eq!(
+            db.execute_query_str("DeLeTe key3").unwrap(),
+            ExecutionResult::Deleted(true)
+        );
+    }
+
+    #[test]
+    fn test_execute_query_str_update() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        // Insert initial value
+        db.execute_query_str("INSERT updatekey initial").unwrap();
+        let result = db.execute_query_str("GET updatekey").unwrap();
+        assert_eq!(result, ExecutionResult::Value(Some(b"initial".to_vec())));
+
+        // Update the value
+        db.execute_query_str("INSERT updatekey updated").unwrap();
+        let result = db.execute_query_str("GET updatekey").unwrap();
+        assert_eq!(result, ExecutionResult::Value(Some(b"updated".to_vec())));
+    }
+
+    #[test]
+    fn test_execute_query_str_invalid_queries() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        // Empty query
+        assert!(matches!(
+            db.execute_query_str(""),
+            Err(DbError::InvalidQuery(_))
+        ));
+
+        // Unknown command
+        assert!(matches!(
+            db.execute_query_str("UNKNOWN key"),
+            Err(DbError::InvalidQuery(_))
+        ));
+
+        // Wrong number of arguments
+        assert!(matches!(
+            db.execute_query_str("GET"),
+            Err(DbError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            db.execute_query_str("GET key extra"),
+            Err(DbError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            db.execute_query_str("INSERT key"),
+            Err(DbError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            db.execute_query_str("DELETE"),
+            Err(DbError::InvalidQuery(_))
+        ));
+
+        // Unmatched quotes
+        assert!(matches!(
+            db.execute_query_str("INSERT key \"unmatched"),
+            Err(DbError::InvalidQuery(_))
+        ));
+    }
+
+    #[test]
+    fn test_execute_query_str_special_characters() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        // Keys with special characters
+        db.execute_query_str("INSERT user:123:email \"user@example.com\"").unwrap();
+        let result = db.execute_query_str("GET user:123:email").unwrap();
+        assert_eq!(
+            result,
+            ExecutionResult::Value(Some(b"user@example.com".to_vec()))
+        );
+
+        // Unicode in keys and values
+        db.execute_query_str("INSERT τö¿µê╖σÉì \"σ╝áΣ╕ë\"").unwrap();
+        let result = db.execute_query_str("GET τö¿µê╖σÉì").unwrap();
+        assert_eq!(
+            result,
+            ExecutionResult::Value(Some("σ╝áΣ╕ë".as_bytes().to_vec()))
+        );
+
+        // Emojis
+        db.execute_query_str("INSERT emoji \"≡ƒÄë≡ƒÜÇ\"").unwrap();
+        let result = db.execute_query_str("GET emoji").unwrap();
+        assert_eq!(
+            result,
+            ExecutionResult::Value(Some("≡ƒÄë≡ƒÜÇ".as_bytes().to_vec()))
+        );
+    }
+
+    #[test]
+    fn test_execute_query_str_empty_value() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        // Insert empty value with quotes
+        db.execute_query_str("INSERT emptyval \"\"").unwrap();
+        let result = db.execute_query_str("GET emptyval").unwrap();
+        assert_eq!(result, ExecutionResult::Value(Some(b"".to_vec())));
+    }
+
+    #[test]
+    fn test_execute_query_str_whitespace_handling() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        // Extra whitespace in commands
+        db.execute_query_str("   INSERT   spacekey   spacevalue   ").unwrap();
+        let result = db.execute_query_str("   GET    spacekey   ").unwrap();
+        assert_eq!(result, ExecutionResult::Value(Some(b"spacevalue".to_vec())));
+
+        // Preserve spaces in quoted values
+        db.execute_query_str("INSERT spaces \"  leading and trailing  \"").unwrap();
+        let result = db.execute_query_str("GET spaces").unwrap();
+        assert_eq!(
+            result,
+            ExecutionResult::Value(Some(b"  leading and trailing  ".to_vec()))
+        );
+    }
+
+    #[test]
+    fn test_execute_query_str_complex_scenario() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        // Simulate a user session scenario
+        let session_id = "session:user:12345:token";
+        // Use a simple JSON without escaped quotes to avoid confusion
+        let session_data = "{user_id: 12345, expires: 1234567890}";
+
+        // Create session
+        let query = format!("INSERT {} \"{}\"", session_id, session_data);
+        assert_eq!(db.execute_query_str(&query).unwrap(), ExecutionResult::Success);
+
+        // Verify session exists
+        let query = format!("GET {}", session_id);
+        let result = db.execute_query_str(&query).unwrap();
+        assert_eq!(
+            result,
+            ExecutionResult::Value(Some(session_data.as_bytes().to_vec()))
+        );
+
+        // Update session
+        let new_session_data = "{user_id: 12345, expires: 9999999999}";
+        let query = format!("INSERT {} \"{}\"", session_id, new_session_data);
+        assert_eq!(db.execute_query_str(&query).unwrap(), ExecutionResult::Success);
+
+        // Verify update
+        let query = format!("GET {}", session_id);
+        let result = db.execute_query_str(&query).unwrap();
+        assert_eq!(
+            result,
+            ExecutionResult::Value(Some(new_session_data.as_bytes().to_vec()))
+        );
+
+        // Delete session
+        let query = format!("DELETE {}", session_id);
+        assert_eq!(
+            db.execute_query_str(&query).unwrap(),
+            ExecutionResult::Deleted(true)
+        );
+
+        // Verify deletion
+        let query = format!("GET {}", session_id);
+        assert_eq!(
+            db.execute_query_str(&query).unwrap(),
+            ExecutionResult::Value(None)
+        );
     }
 }
