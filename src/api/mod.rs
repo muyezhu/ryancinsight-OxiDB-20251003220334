@@ -6,6 +6,7 @@
 use crate::core::common::error::DbError;
 use crate::core::query::commands::{Command, Key, Value};
 use crate::core::query::executor::{execute_command, ExecutionResult}; // Added ExecutionResult
+use crate::core::query::parser::parse_query_string;
 use crate::core::storage::engine::simple_file_kv_store::SimpleFileKvStore;
 use std::path::Path;
 
@@ -111,6 +112,26 @@ impl Oxidb {
         }
     }
 
+    /// Parses and executes a query string using the built-in query parser.
+    ///
+    /// This provides a convenience layer for simple string-based queries,
+    /// translating them into [`Command`] values which are then executed by the
+    /// standard command executor.
+    ///
+    /// # Arguments
+    /// * `query_string` - The textual query to evaluate, supporting the same
+    ///   syntax described in [`parse_query_string`].
+    ///
+    /// # Returns
+    /// * `Ok(ExecutionResult)` describing the outcome of the command.
+    /// * `Err(DbError::InvalidQuery)` if the query string cannot be parsed.
+    /// * `Err(DbError)` for any execution error reported by the underlying
+    ///   storage engine or executor.
+    pub fn execute_query_str(&mut self, query_string: &str) -> Result<ExecutionResult, DbError> {
+        let command = parse_query_string(query_string)?;
+        execute_command(&mut self.store, command)
+    }
+
     /// Persists all current in-memory data to the main data file on disk.
     ///
     /// This method explicitly triggers the `save_to_disk` operation on the underlying
@@ -133,9 +154,9 @@ impl Oxidb {
 #[cfg(test)]
 mod tests {
     use super::*; // Imports Oxidb, Key, Value etc.
-    use tempfile::NamedTempFile; // For creating temporary db files
-    use std::path::PathBuf; // Added for derive_wal_path_for_test
     use crate::core::storage::engine::traits::KeyValueStore; // Added for store.contains_key
+    use std::path::PathBuf; // Added for derive_wal_path_for_test
+    use tempfile::NamedTempFile; // For creating temporary db files
 
     #[test]
     fn test_oxidb_insert_and_get() {
@@ -185,7 +206,7 @@ mod tests {
         assert!(get_deleted_result.is_ok());
         assert_eq!(get_deleted_result.unwrap(), None); // Verify deleted
     }
-    
+
     #[test]
     fn test_oxidb_delete_non_existent() {
         let temp_file = NamedTempFile::new().unwrap();
@@ -246,16 +267,22 @@ mod tests {
             // WAL file should exist if inserts happened.
             // (This check depends on SimpleFileKvStore's WAL behavior after insert)
             // For this test, we assume WAL is written to on put.
-            if db.store.contains_key(&key).unwrap() { // Check if key is in cache, implying a put happened
-                 assert!(wal_path.exists(), "WAL file should exist after insert before persist.");
+            if db.store.contains_key(&key).unwrap() {
+                // Check if key is in cache, implying a put happened
+                assert!(
+                    wal_path.exists(),
+                    "WAL file should exist after insert before persist."
+                );
             }
-
 
             let persist_result = db.persist();
             assert!(persist_result.is_ok());
 
             // After persist, WAL should be cleared, and data should be in the main file.
-            assert!(!wal_path.exists(), "WAL file should not exist after persist.");
+            assert!(
+                !wal_path.exists(),
+                "WAL file should not exist after persist."
+            );
         }
 
         // Re-load the database
@@ -263,5 +290,57 @@ mod tests {
         let get_result = reloaded_db.get(key.clone());
         assert!(get_result.is_ok());
         assert_eq!(get_result.unwrap(), Some(value));
+    }
+
+    #[test]
+    fn test_execute_query_str_insert_get_delete() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        let insert_result = db.execute_query_str("INSERT api_key api_value");
+        assert!(matches!(insert_result, Ok(ExecutionResult::Success)));
+
+        let get_result = db.execute_query_str("GET api_key");
+        match get_result {
+            Ok(ExecutionResult::Value(Some(value))) => {
+                assert_eq!(value, b"api_value".to_vec());
+            }
+            other => panic!("Unexpected GET result: {:?}", other),
+        }
+
+        let delete_result = db.execute_query_str("DELETE api_key");
+        assert_eq!(delete_result.unwrap(), ExecutionResult::Deleted(true));
+
+        let get_after_delete = db.execute_query_str("GET api_key");
+        assert_eq!(get_after_delete.unwrap(), ExecutionResult::Value(None));
+    }
+
+    #[test]
+    fn test_execute_query_str_with_quoted_value() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        db.execute_query_str("INSERT complex_key \"complex value with spaces\"")
+            .expect("INSERT should succeed");
+
+        let get_result = db.execute_query_str("GET complex_key");
+        match get_result {
+            Ok(ExecutionResult::Value(Some(value))) => {
+                assert_eq!(value, b"complex value with spaces".to_vec());
+            }
+            other => panic!("Unexpected GET result: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_execute_query_str_invalid_query() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut db = Oxidb::new(temp_file.path()).unwrap();
+
+        let result = db.execute_query_str("UNKNOWN command");
+        match result {
+            Err(DbError::InvalidQuery(_)) => {} // Expected path
+            other => panic!("Expected InvalidQuery error, got {:?}", other),
+        }
     }
 }
