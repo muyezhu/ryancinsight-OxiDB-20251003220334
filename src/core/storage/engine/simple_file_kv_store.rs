@@ -25,6 +25,11 @@ impl SimpleFileKvStore {
     }
 
     fn load_from_disk(&mut self) -> Result<(), DbError> {
+        let temp_path = self.file_path.with_extension("tmp");
+        if temp_path.exists() {
+            std::fs::rename(&temp_path, &self.file_path).map_err(DbError::IoError)?;
+        }
+
         self.cache.clear();
         let file = match File::open(&self.file_path) {
             Ok(f) => f,
@@ -55,19 +60,24 @@ impl SimpleFileKvStore {
     }
 
     fn save_to_disk(&self) -> Result<(), DbError> {
+        let temp_path = self.file_path.with_extension("tmp");
         let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(&self.file_path)
+            .open(&temp_path)
             .map_err(DbError::IoError)?;
+
         let mut writer = BufWriter::new(file);
 
         for (key, value) in &self.cache {
             Vec::<u8>::serialize(key, &mut writer)?;
             Vec::<u8>::serialize(value, &mut writer)?;
         }
+
         writer.flush().map_err(DbError::IoError)?;
+        std::fs::rename(&temp_path, &self.file_path).map_err(DbError::IoError)?;
+
         Ok(())
     }
 }
@@ -100,6 +110,51 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+    use std::fs;
+
+    #[test]
+    fn test_atomic_write_consistency() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let path = temp_file.path();
+        let mut store = SimpleFileKvStore::new(path).unwrap();
+
+        store.put(b"key1".to_vec(), b"value1".to_vec()).unwrap();
+        store.put(b"key2".to_vec(), b"value2".to_vec()).unwrap();
+        store.delete(&b"key1".to_vec()).unwrap();
+        store.put(b"key3".to_vec(), b"value3".to_vec()).unwrap();
+
+        let reloaded_store = SimpleFileKvStore::new(path).unwrap();
+        assert!(!reloaded_store.contains_key(&b"key1".to_vec()).unwrap());
+        assert_eq!(reloaded_store.get(&b"key2".to_vec()).unwrap(), Some(b"value2".to_vec()));
+        assert_eq!(reloaded_store.get(&b"key3".to_vec()).unwrap(), Some(b"value3".to_vec()));
+    }
+
+    #[test]
+    fn test_recovery_from_temp_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("my.db");
+        let temp_path = db_path.with_extension("tmp");
+
+        let mut store1 = SimpleFileKvStore::new(&db_path).unwrap();
+        store1.put(b"key1".to_vec(), b"value1".to_vec()).unwrap();
+        
+        let mut temp_store = SimpleFileKvStore {
+            file_path: db_path.clone(),
+            cache: HashMap::new(),
+        };
+        temp_store.put(b"key2".to_vec(), b"value2".to_vec()).unwrap();
+        
+        let mut file_content = Vec::new();
+        for (key, value) in &temp_store.cache {
+            Vec::<u8>::serialize(key, &mut file_content).unwrap();
+            Vec::<u8>::serialize(value, &mut file_content).unwrap();
+        }
+        fs::write(&temp_path, file_content).unwrap();
+
+        let recovered_store = SimpleFileKvStore::new(&db_path).unwrap();
+        assert!(!recovered_store.contains_key(&b"key1".to_vec()).unwrap());
+        assert_eq!(recovered_store.get(&b"key2".to_vec()).unwrap(), Some(b"value2".to_vec()));
+    }
 
     #[test]
     fn test_new_store_empty_and_reload() {

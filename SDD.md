@@ -109,17 +109,18 @@ This provides a basic, persistent key-value store implementation using a single 
     *   `file_path: PathBuf`: Stores the path to the data file.
     *   `cache: HashMap<Vec<u8>, Vec<u8>>`: An in-memory cache of the entire database content. All operations (`put`, `get`, `delete`, `contains_key`) primarily interact with this cache.
 
-*   **Initialization (`new`)**:
-    *   When a `SimpleFileKvStore` is created with a file path:
-        *   It calls an internal `load_from_disk()` method.
-        *   `load_from_disk()` attempts to open the file. If the file is not found, it's treated as a new store (empty cache), which is not an error.
-        *   If the file exists, its entire content is read using a `BufReader`. The method then deserializes key-value pairs sequentially and populates the in-memory `cache`.
-    *   This means the entire dataset is loaded into memory upon startup if the file exists and contains data.
+*   **Initialization and Recovery (`new`, `load_from_disk`)**:
+    *   When a `SimpleFileKvStore` is created, it immediately calls `load_from_disk()` to ensure it reflects the latest persisted state.
+    *   **Recovery on Load**: To handle crashes, `load_from_disk` first checks for a temporary file (e.g., `my.db.tmp`). If one exists, it means a previous write was interrupted. The store recovers by renaming the temporary file to become the main database file, thus completing the interrupted operation.
+    *   After the potential recovery step, it loads the main data file into the in-memory `cache`. If no file exists, it starts as an empty store. This ensures the database always starts in a consistent state.
 
-*   **Persistence (`save_to_disk`)**:
-    *   Any operation that modifies the data (`put`, `delete`) triggers a full rewrite of the data file by calling `save_to_disk()`.
-    *   This method iterates over the entire `cache`, serializes each key-value pair, and writes them sequentially to the file using a `BufWriter`. The file is truncated before writing (opened with `truncate(true)` and `create(true)` options).
-    *   This approach is simple but inefficient for large datasets or frequent writes.
+*   **Persistence and Atomicity (`save_to_disk`)**:
+    *   To guarantee that write operations (`put`, `delete`) are atomic, the store uses a "write-and-rename" strategy instead of writing directly to the main database file.
+    *   **Atomic Write Process**:
+        1.  The entire content of the `cache` is written to a new temporary file.
+        2.  The data is flushed to ensure it's on disk.
+        3.  The temporary file is atomically renamed to the main database file name. This operation is typically atomic at the OS level.
+    *   This process ensures that a crash during a write will not corrupt the main data file. The database will either be in the state before the operation began or in the state after it successfully completed.
 
 *   **Serialization Format (in the file):**
     *   Each key-value pair is stored sequentially. Keys and values are `Vec<u8>`.
